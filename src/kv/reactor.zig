@@ -7,36 +7,40 @@ pub const Reactor = struct {
     const Self = @This();
 
     server_fd: fd_t,
-    port: u32,
+    listen_port: u32,
 
-    fn listen(self: Self, ip: []const u8, port: u32) !void {
-        if (self.server_fd >= 0) {
-            return error.AlreadyListened;
-        }
+    pub fn listen(self: *Self, ip_str: []const u8, port: u16) !void {
+        if (self.server_fd >= 0) return error.AlreadyListening;
 
-        const bind_all = (ip.len == 0) or (std.mem.eql(u8, ip, "0.0.0.0"));
-        const ip_addr = if (bind_all) 0 else try getIpAddr();
+        const bind_all = (ip_str.len == 0) or (std.mem.eql(u8, ip_str, "0.0.0.0"));
+        const ip_addr = if (bind_all) 0 else try parseIpv4Address(ip_str);
 
-        const socket_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+        const socket_rc = linux.socket(
+            linux.AF.INET,
+            linux.SOCK.STREAM,
+            0,
+        );
         var err = linux.errno(socket_rc);
         if (err != .SUCCESS) {
             logErrno("socket", err);
             return error.SocketFailed;
         }
-        const server_fd: fd_t = @intCast(socket_rc);
-        defer _ = linux.close(server_fd);
 
-        const opt: i32 = 1;
+        const server_fd: fd_t = @intCast(socket_rc);
+        // 更正，此处返回error时才执行，正常退出不执行
+        errdefer _ = linux.close(server_fd);
+
+        const one: i32 = 1;
         const opt_rc = linux.setsockopt(
             server_fd,
             linux.SOL.SOCKET,
             linux.SO.REUSEADDR,
-            std.mem.asBytes(&opt),
-            @sizeOf(opt),
+            std.mem.asBytes(&one),
+            @sizeOf(i32),
         );
         err = linux.errno(opt_rc);
         if (err != .SUCCESS) {
-            logErrno("setsockopt", err);
+            logErrno("setsockopt(SO_REUSEADDR)", err);
             return error.SetSockOptFailed;
         }
 
@@ -44,7 +48,11 @@ pub const Reactor = struct {
             .addr = ip_addr,
             .port = std.mem.nativeToBig(u16, port),
         };
-        const bind_rc = linux.bind(server_fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+        const bind_rc = linux.bind(
+            server_fd,
+            @ptrCast(&addr),
+            @sizeOf(linux.sockaddr.in),
+        );
         err = linux.errno(bind_rc);
         if (err != .SUCCESS) {
             logErrno("bind", err);
@@ -59,18 +67,25 @@ pub const Reactor = struct {
         }
 
         self.server_fd = server_fd;
-        self.port = port;
+        self.listen_port = port;
+
+        if (bind_all) {
+            std.debug.print("[Reactor] Binding to all interfaces (0.0.0.0)\n", .{});
+        } else {
+            std.debug.print("[Reactor] Strictly binding to IP: {s}\n", .{ip_str});
+        }
     }
 };
 
-fn logErrno(comptime info: []const u8, err: linux.E) void {
-    std.debug.print("{} failed due to {}.\n", .{ info, @tagName(err) });
+fn logErrno(comptime name: []const u8, err: linux.E) void {
+    std.debug.print("[Reactor] {s} failed: {s}\n", .{ name, @tagName(err) });
 }
 
-fn getIpAddr(ip: []const u8) !u32 {
-    if (ip.len == 0 or std.mem.eql(u8, ip, "0.0.0.0")) return 0;
-    const addr = std.Io.net.Ip4Address.parse(ip, 0) catch error.ParseIpv4Address;
-    return @intCast(addr.bytes);
+fn parseIpv4Address(ip_str: []const u8) error{InvalidIpv4Address}!u32 {
+    if (ip_str.len == 0 or std.mem.eql(u8, ip_str, "0.0.0.0")) return 0;
+    const address = std.Io.net.Ip4Address.parse(ip_str, 0) catch
+        return error.InvalidIpv4Address;
+    return @bitCast(address.bytes);
 }
 
 test "tcp server" {}
