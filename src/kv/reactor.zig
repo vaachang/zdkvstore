@@ -1,13 +1,41 @@
 const std = @import("std");
 const linux = std.os.linux;
+const Allocator = std.mem.Allocator;
 
 const fd_t = linux.fd_t;
 
 pub const Reactor = struct {
     const Self = @This();
 
-    server_fd: fd_t,
+    server_fd: fd_t = -1,
     listen_port: u32,
+    epfd: fd_t,
+    allocator: Allocator,
+
+    pub fn init(allocator: Allocator) Self {
+        const epoll_create_rc = linux.epoll_create1(0);
+        const err = linux.errno(epoll_create_rc);
+        if (err != .SUCCESS) {
+            logErrno("epoll_create", err);
+            return error.EpollCreateFailed;
+        }
+        return .{
+            .epfd = @intCast(epoll_create_rc),
+            .allocator = allocator,
+        };
+    }
+
+    pub fn start(self: *Self) void {
+        try self.listen();
+        const ev = linux.epoll_event{
+            .events = linux.EPOLL.IN,
+            .data = self.server_fd,
+        };
+
+        linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_ADD, self.server_fd, &ev);
+        const epoll_events = linux.epoll_events;
+        linux.epoll_wait(self.epfd, epoll_events, 1024, -1);
+    }
 
     pub fn listen(self: *Self, ip_str: []const u8, port: u16) !void {
         if (self.server_fd >= 0) return error.AlreadyListening;
