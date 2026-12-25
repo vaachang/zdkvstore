@@ -4,13 +4,31 @@ const Allocator = std.mem.Allocator;
 
 const fd_t = linux.fd_t;
 
+const Config = struct {
+    ip: []const u8 = "0.0.0.0",
+    port: u16 = 22333,
+};
+
 pub const Reactor = struct {
     const Self = @This();
 
     server_fd: fd_t = -1,
-    listen_port: u32,
+    listen_port: u16,
     epfd: fd_t,
     allocator: Allocator,
+
+    fn FullTest(config: *Config) void {
+        const gpa = std.testing.allocator;
+        const instance = init(gpa);
+        instance.listen(config.ip, config.port);
+        const ev: linux.epoll_event = .{ .data = instance.server_fd, .events = linux.EPOLL.IN };
+        const epoll_ctl_rc = linux.epoll_ctl(instance.epfd, linux.EPOLL.CTL_ADD, instance.server_fd, ev);
+        const err = linux.errno(epoll_ctl_rc);
+        if (err != .SUCCESS) {
+            logErrno("epoll_ctl", err);
+            return error.EpollCtlFailed;
+        }
+    }
 
     pub fn init(allocator: Allocator) Self {
         const epoll_create_rc = linux.epoll_create1(0);
