@@ -13,6 +13,36 @@ const Config = struct {
     port: u16 = 22333,
 };
 
+const Event = enum {
+    const Self = @This();
+
+    read,
+    write,
+
+    inline fn mask(self: Self) i32 {
+        const event = switch (self) {
+            .read => linux.EPOLL.IN,
+            .write => linux.EPOLL.OUT,
+        };
+        return event;
+    }
+};
+
+const Operation = enum {
+    const Self = @This();
+
+    add,
+    modify,
+
+    inline fn mask(self: Self) i32 {
+        const op = switch (self) {
+            .add => linux.EPOLL.CTL_ADD,
+            .modify => linux.EPOLL.CTL_MOD,
+        };
+        return op;
+    }
+};
+
 pub const Reply = struct {
     consumed: usize = 0,
     produced: usize = 0,
@@ -121,6 +151,25 @@ pub const Reactor = struct {
             std.debug.print("[Reactor] Binding to all interfaces (0.0.0.0)\n", .{});
         } else {
             std.debug.print("[Reactor] Strictly binding to IP: {s}\n", .{ip_str});
+        }
+    }
+
+    fn initConnBuffer(self: *Self, fd: fd_t) void {
+        const c = self.connections[fd];
+        c.fd = fd;
+    }
+
+    fn adopt(self: *Self, fd: fd_t, allocate_buffers: bool) void {
+        if (allocate_buffers)
+            self.initConnBuffer(fd);
+    }
+
+    fn setEvent(self: *Self, fd: fd_t, event: Event, op: Operation) void {
+        const epoll_ctl_rc = linux.epoll_ctl(self.epfd, op.mask(), fd, event.mask());
+        const err = linux.errno(epoll_ctl_rc);
+        if (err != .SUCCESS) {
+            logErrno("listen", err);
+            return error.EpollCtlFailed;
         }
     }
 };
