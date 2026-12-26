@@ -17,42 +17,17 @@ pub const Reactor = struct {
     epfd: fd_t,
     allocator: Allocator,
 
-    fn FullTest(config: *Config) void {
-        const gpa = std.testing.allocator;
-        const instance = init(gpa);
-        instance.listen(config.ip, config.port);
-        const ev: linux.epoll_event = .{ .data = instance.server_fd, .events = linux.EPOLL.IN };
-        const epoll_ctl_rc = linux.epoll_ctl(instance.epfd, linux.EPOLL.CTL_ADD, instance.server_fd, ev);
-        const err = linux.errno(epoll_ctl_rc);
+    pub fn init(allocator: Allocator) !Self {
+        const epoll_create1_rc = linux.epoll_create1(0);
+        const err = linux.errno(epoll_create1_rc);
         if (err != .SUCCESS) {
-            logErrno("epoll_ctl", err);
-            return error.EpollCtlFailed;
-        }
-    }
-
-    pub fn init(allocator: Allocator) Self {
-        const epoll_create_rc = linux.epoll_create1(0);
-        const err = linux.errno(epoll_create_rc);
-        if (err != .SUCCESS) {
-            logErrno("epoll_create", err);
-            return error.EpollCreateFailed;
+            logErrno("epoll_create1", err);
+            return error.EpollCreate1Failed;
         }
         return .{
-            .epfd = @intCast(epoll_create_rc),
+            .epfd = @intCast(epoll_create1_rc),
             .allocator = allocator,
         };
-    }
-
-    pub fn start(self: *Self) void {
-        try self.listen();
-        const ev = linux.epoll_event{
-            .events = linux.EPOLL.IN,
-            .data = self.server_fd,
-        };
-
-        linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_ADD, self.server_fd, &ev);
-        const epoll_events = linux.epoll_events;
-        linux.epoll_wait(self.epfd, epoll_events, 1024, -1);
     }
 
     pub fn listen(self: *Self, ip_str: []const u8, port: u16) !void {
@@ -133,5 +108,3 @@ fn parseIpv4Address(ip_str: []const u8) error{InvalidIpv4Address}!u32 {
         return error.InvalidIpv4Address;
     return @bitCast(address.bytes);
 }
-
-test "tcp server" {}
