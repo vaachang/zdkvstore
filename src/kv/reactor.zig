@@ -4,9 +4,32 @@ const Allocator = std.mem.Allocator;
 
 const fd_t = linux.fd_t;
 
+const connection_capacity: usize = 1024;
+const buffer_length: usize = 1024 * 1024;
+const max_events: usize = 1024;
+
 const Config = struct {
     ip: []const u8 = "0.0.0.0",
     port: u16 = 22333,
+};
+
+pub const Reply = struct {
+    consumed: usize = 0,
+    produced: usize = 0,
+};
+
+pub const Handler = *const fn (
+    input: []const u8,
+    output: []u8,
+) Reply;
+
+const Connection = struct {
+    // -1表示空槽位
+    fd: fd_t = -1,
+    rbuffer: ?[]u8 = null,
+    wbuffer: ?[]u8 = null,
+    rlength: usize = 0,
+    wlength: usize = 0,
 };
 
 pub const Reactor = struct {
@@ -15,9 +38,11 @@ pub const Reactor = struct {
     server_fd: fd_t = -1,
     listen_port: u16,
     epfd: fd_t,
+    handler: Handler,
     allocator: Allocator,
+    connections: [connection_capacity]Connection,
 
-    pub fn init(allocator: Allocator) !Self {
+    pub fn init(allocator: Allocator, handler: Handler) !Self {
         const epoll_create1_rc = linux.epoll_create1(0);
         const err = linux.errno(epoll_create1_rc);
         if (err != .SUCCESS) {
@@ -27,6 +52,8 @@ pub const Reactor = struct {
         return .{
             .epfd = @intCast(epoll_create1_rc),
             .allocator = allocator,
+            .handler = handler,
+            .connections = @splat(.{}),
         };
     }
 
