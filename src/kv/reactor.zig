@@ -40,8 +40,9 @@ pub const Rector = struct {
     keep_running: std.atomic.Value(bool) = .init(true),
     ip: []const u8,
     port: u16,
+    master_fd: fd_t = -1,
 
-    pub fn init(allocator: Allocator, handler: Handler, config: *Config) !Self {
+    pub fn init(allocator: Allocator, handler: Handler, config: *Config, master_fd: fd_t) !Self {
         const epfd = epoll_create1(0);
         return .{
             .epfd = epfd,
@@ -50,12 +51,14 @@ pub const Rector = struct {
             .connections = @splat(.{}),
             .ip = config.ip,
             .port = config.port,
+            .master_fd = master_fd,
         };
     }
 
     pub fn deinit(self: *Self) void {
         close(self.epfd);
         close(self.server_fd);
+        if (self.master_fd != -1) close(self.master_fd);
         self.closeAll();
     }
 
@@ -77,10 +80,11 @@ pub const Rector = struct {
             .addr = parseIpv4Address(ip),
             .port = std.mem.nativeToBig(u16, port),
         };
-        try bind(server_fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+        bind(server_fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)) catch return error.BindFailed;
         try listen(server_fd, 128);
         self.server_fd = server_fd;
         try self.register(server_fd);
+        std.debug.print("[Reactor] Binding to IP: {s}\n", .{self.ip});
     }
 
     fn addConnection(self: *Self, fd: fd_t) void {
@@ -130,6 +134,7 @@ pub const Rector = struct {
         self.initListener(self.ip, self.port);
 
         defer self.deinit();
+        if (self.master_fd >= 0) self.register(self.master_fd);
         while (self.keep_running) {
             self.poll();
         }
