@@ -4,85 +4,45 @@ const Allocator = std.mem.Allocator;
 
 const fd_t = linux.fd_t;
 
-const connection_capacity: usize = 1024;
-const buffer_length: usize = 1024 * 1024;
-const max_events: usize = 1024;
-const epoll_timeout: i32 = 1;
+const connection_capacity = 1024;
+const buffer_length = 1024 * 1024;
+const events_size = 1024;
+const epoll_wait_time_ms = 1;
 
 const Config = struct {
     ip: []const u8 = "0.0.0.0",
     port: u16 = 22333,
 };
 
-const Event = enum {
-    const Self = @This();
-
-    read,
-    write,
-
-    inline fn mask(self: Self) i32 {
-        const event = switch (self) {
-            .read => linux.EPOLL.IN,
-            .write => linux.EPOLL.OUT,
-        };
-        return event;
-    }
+const Reply = struct {
+    consumed: usize,
+    produced: usize,
 };
 
-const Operation = enum {
-    const Self = @This();
-
-    add,
-    modify,
-
-    inline fn mask(self: Self) i32 {
-        const op = switch (self) {
-            .add => linux.EPOLL.CTL_ADD,
-            .modify => linux.EPOLL.CTL_MOD,
-        };
-        return op;
-    }
-};
-
-pub const Reply = struct {
-    consumed: usize = 0,
-    produced: usize = 0,
-};
-
-pub const Handler = *const fn (
-    input: []const u8,
-    output: []u8,
-) Reply;
+const Handler = *const fn (input: []const u8, output: []u8) Reply;
 
 const Connection = struct {
-    // -1表示空槽位
     fd: fd_t = -1,
-    rbuffer: ?[]u8 = null,
-    wbuffer: ?[]u8 = null,
+    rbuffer: []u8 = &.{},
+    wbuffer: []u8 = &.{},
     rlength: usize = 0,
     wlength: usize = 0,
 };
 
-pub const Reactor = struct {
+pub const Rector = struct {
     const Self = @This();
 
+    epfd: fd_t = -1,
     server_fd: fd_t = -1,
-    listen_port: u16,
-    epfd: fd_t,
-    handler: Handler,
     allocator: Allocator,
+    handler: Handler,
     connections: [connection_capacity]Connection,
-    keep_running: std.atomic.Value(bool) = true,
+    keep_running: std.atomic.Value(bool) = .init(true),
 
-    fn init(allocator: Allocator, handler: Handler) !Self {
-        const epoll_create1_rc = linux.epoll_create1(0);
-        const err = linux.errno(epoll_create1_rc);
-        if (err != .SUCCESS) {
-            logErrno("epoll_create1", err);
-            return error.EpollCreate1Failed;
-        }
+    pub fn init(allocator: Allocator, handler: Handler) !Self {
+        const epfd = epoll_create1(0);
         return .{
-            .epfd = @intCast(epoll_create1_rc),
+            .epfd = epfd,
             .allocator = allocator,
             .handler = handler,
             .connections = @splat(.{}),
@@ -90,268 +50,234 @@ pub const Reactor = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        close(self.epfd);
+        close(self.server_fd);
+        self.closeAll();
+    }
+
+    fn closeAll(self: *Self) void {
         for (0..connection_capacity) |i| {
-            const fd = self.connections[i].fd;
-            if (fd >= 0) {
-                self.closeConn(fd);
-            }
-        }
-        if (self.epfd >= 0) {
-            _ = linux.close(self.epfd);
-            self.epfd = -1;
+            const c = &self.connections[i];
+            if (c.fd == -1) continue;
+            close(c.fd);
+            c.fd = -1;
+            self.deinitBuffer(c);
         }
     }
 
-    fn closeConn(self: *Self, fd: fd_t) void {
+    fn initListener(self: *Self, ip: []const u8, port: u16) !void {
+        const server_fd = try socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+        const one: i32 = 1;
+        try setsockopt(server_fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(one));
+        const addr = linux.sockaddr.in{
+            .addr = parseIpv4Address(ip),
+            .port = std.mem.nativeToBig(u16, port),
+        };
+        try bind(server_fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
+        try listen(server_fd, 128);
+        self.server_fd = server_fd;
+        try self.register(server_fd);
+    }
+
+    fn addConnection(self: *Self, fd: fd_t) void {
         const c = &self.connections[@intCast(fd)];
-        self.allocator.free(c.rbuffer);
-        self.allocator.free(c.wbuffer);
-        c.rlength = 0;
-        c.wlength = 0;
-        _ = linux.close(fd);
+        self.initBuffer(c);
+        c.fd = fd;
+    }
+
+    fn removeConnection(self: *Self, fd: fd_t) void {
+        const c = &self.connections[@intCast(fd)];
+        self.deinitBuffer(c);
+        close(fd);
         c.fd = -1;
     }
 
-    fn listen(self: *Self, ip_str: []const u8, port: u16) !void {
-        if (self.server_fd >= 0) return error.AlreadyListening;
-
-        const bind_all = (ip_str.len == 0) or (std.mem.eql(u8, ip_str, "0.0.0.0"));
-        const ip_addr = if (bind_all) 0 else try parseIpv4Address(ip_str);
-
-        const socket_rc = linux.socket(
-            linux.AF.INET,
-            linux.SOCK.STREAM,
-            0,
-        );
-        var err = linux.errno(socket_rc);
-        if (err != .SUCCESS) {
-            logErrno("socket", err);
-            return error.SocketFailed;
-        }
-
-        const server_fd: fd_t = @intCast(socket_rc);
-        // 更正，此处返回error时才执行，正常退出不执行
-        errdefer _ = linux.close(server_fd);
-
-        const one: i32 = 1;
-        const opt_rc = linux.setsockopt(
-            server_fd,
-            linux.SOL.SOCKET,
-            linux.SO.REUSEADDR,
-            std.mem.asBytes(&one),
-            @sizeOf(i32),
-        );
-        err = linux.errno(opt_rc);
-        if (err != .SUCCESS) {
-            logErrno("setsockopt(SO_REUSEADDR)", err);
-            return error.SetSockOptFailed;
-        }
-
-        const addr = linux.sockaddr.in{
-            .addr = ip_addr,
-            .port = std.mem.nativeToBig(u16, port),
-        };
-        const bind_rc = linux.bind(
-            server_fd,
-            @ptrCast(&addr),
-            @sizeOf(linux.sockaddr.in),
-        );
-        err = linux.errno(bind_rc);
-        if (err != .SUCCESS) {
-            logErrno("bind", err);
-            return error.BindFailed;
-        }
-
-        const listen_rc = linux.listen(server_fd, 128);
-        err = linux.errno(listen_rc);
-        if (err != .SUCCESS) {
-            logErrno("listen", err);
-            return error.ListenFailed;
-        }
-
-        self.server_fd = server_fd;
-        self.listen_port = port;
-
-        if (bind_all) {
-            std.debug.print("[Reactor] Binding to all interfaces (0.0.0.0)\n", .{});
-        } else {
-            std.debug.print("[Reactor] Strictly binding to IP: {s}\n", .{ip_str});
-        }
-    }
-
-    fn initConnBuffer(self: *Self, fd: fd_t) !void {
-        const c = &self.connections[@intCast(fd)];
-        c.fd = fd;
+    fn initBuffer(self: *Self, c: *Connection) !void {
         c.rbuffer = try self.allocator.alloc(u8, buffer_length);
-        errdefer {
-            self.allocator.free(c.rbuffer);
-            c.fd = -1;
-            c.rbuffer = null;
-        }
         c.wbuffer = try self.allocator.alloc(u8, buffer_length);
     }
 
-    fn adopt(self: *Self, fd: fd_t) !void {
-        try self.initConnBuffer(fd);
-        try self.setEvent(fd, .read, .add);
+    fn deinitBuffer(self: *Self, c: *Connection) void {
+        self.allocator.free(c.rbuffer);
+        self.allocator.free(c.wbuffer);
     }
 
-    fn setEvent(self: *Self, fd: fd_t, event: Event, op: Operation) !void {
+    fn register(self: *Self, fd: fd_t) !void {
         const ev = linux.epoll_event{
             .data = .{ .fd = fd },
-            .events = event.mask(),
+            .events = linux.EPOLL.IN,
         };
-        const epoll_ctl_rc = linux.epoll_ctl(self.epfd, op.mask(), fd, ev);
-        const err = linux.errno(epoll_ctl_rc);
-        if (err != .SUCCESS) {
-            logErrno("listen", err);
-            return error.EpollCtlFailed;
-        }
+        try epoll_ctl(self.epfd, linux.EPOLL.CTL_ADD, fd, &ev);
     }
 
-    fn start(allocator: Allocator, handler: Handler, config: Config, master_fd: fd_t) !void {
-        var self = try init(allocator, handler);
+    fn modify(self: *Self, fd: fd_t, event: u32) !void {
+        const ev = linux.epoll_event{
+            .data = .{ .fd = fd },
+            .events = event,
+        };
+        try epoll_ctl(self.epfd, linux.EPOLL.CTL_MOD, fd, &ev);
+    }
+
+    fn unregister(self: *Self, fd: fd_t) !void {
+        try epoll_ctl(self.epfd, linux.EPOLL.CTL_DEL, fd, null);
+    }
+
+    pub fn run(self: *Self, config: *Config) !void {
+        const ip = config.ip;
+        const port = config.port;
+        self.initListener(ip, port);
+
         defer self.deinit();
-
-        try self.listen(config.ip, config.port);
-        try self.run(master_fd);
+        while (self.keep_running) {
+            self.poll();
+        }
     }
 
-    fn run(self: *Self, master_fd: fd_t) void {
-        if (master_fd >= 0) {
-            self.adopt(master_fd);
-        }
-        var events: [max_events]linux.epoll_event = undefined;
-        while (self.keep_running.load(.acquire)) {
-            const epoll_wait_rc = linux.epoll_wait(
-                self.epfd,
-                &events,
-                max_events,
-                epoll_timeout,
-            );
-            const err = linux.errno(epoll_wait_rc);
-            const nready = switch (err) {
-                .SUCCESS => epoll_wait_rc,
-                .INTR => 0,
-                else => {
-                    logErrno("epoll_wait", err);
-                    return error.EpollWaitFailed;
-                },
-            };
-            for (0..nready) |i| {
-                const event = events[i].events;
-                const fd = events[i].data.fd;
-                if (fd == self.server_fd) {
-                    self.acceptCb(fd);
-                    continue;
-                }
-                if (event & linux.EPOLL.IN != 0) {
-                    self.recvCb(fd);
-                } else if (event & linux.EPOLL.OUT != 0) {
-                    self.sendCb(fd);
-                }
-
-                if (event & (linux.EPOLL.ERR | linux.EPOLL.HUP) != 0) {
-                    self.closeConn(fd);
-                }
+    fn poll(self: *Self) !void {
+        const epoll_events: []linux.epoll_event = undefined;
+        const nready = try epoll_wait(self.epfd, epoll_events, epoll_wait_time_ms);
+        for (0..nready) |i| {
+            const fd = epoll_events[i].data.fd;
+            if (fd == self.server_fd) {
+                self.handleAccpet();
+                continue;
+            }
+            const event = epoll_events[i].events;
+            if (event & linux.EPOLL.IN) {
+                self.handleRead(fd);
+            }
+            if (event & linux.EPOLL.OUT) {
+                self.handleWrite(fd);
             }
         }
     }
 
-    fn acceptCb(self: *Self, fd: fd_t) !void {
-        const client_addr = linux.sockaddr.in;
-        const accept_rc = linux.accept(fd, &client_addr, @sizeOf(linux.sockaddr.in));
-        const err = linux.errno(accept_rc);
-        const client_fd: fd_t = switch (err) {
-            .SUCCESS => @intCast(accept_rc),
-            .AGAIN, .INTR => return,
-            else => {
-                logErrno("accept", err);
-                return;
-            },
-        };
+    fn handleAccept(self: *Self) !void {
+        const client_addr = linux.sockaddr.in{};
+        const client_fd = try accept(self.server_fd, @ptrCast(&client_addr), @sizeOf(linux.sockaddr.in));
+        self.register(client_fd);
+    }
 
-        if (client_fd >= connection_capacity) {
-            _ = linux.close(client_fd);
+    fn handleRead(self: *Self, fd: fd_t) void {
+        const c = &self.connections[@intCast(fd)];
+        const n = try recv(fd, c.rbuffer, 0);
+        if (n <= 0) {
+            self.removeConnection(fd);
             return;
         }
+        c.rlength += n;
+        const reply = self.handler(c.rbuffer[0..c.rlength], c.wbuffer[c.wlength..buffer_length]);
+        if (reply.consumed > 0) {
+            const new_rlen = c.rlength - reply.consumed;
+            @memmove(c.rbuffer[0..new_rlen], c.rbuffer[reply.consumed..c.rlength]);
+            c.wlength += reply.produced;
+        }
 
-        setNonBlocking(client_fd);
-        const nodelay: i32 = 1;
-        _ = linux.setsockopt(
-            client_fd,
-            linux.IPPROTO.TCP,
-            linux.TCP.NODELAY,
-            std.mem.asBytes(&nodelay),
-            @sizeOf(i32),
-        );
-
-        self.adopt(client_fd) catch |e| {
-            std.debug.print("[Reactor] adopt clinet fd {d} failed: {s}\n", .{
-                client_fd, @errorName(e),
-            });
-            _ = linux.close(client_fd);
-        };
-    }
-
-    fn recvCb(self: *Self, fd: fd_t) void {
-        const c = &self.connections[@intCast(fd)];
-        _ = c;
-    }
-
-    fn recvSome(fd: fd_t, buffer: []u8) !usize {
-        while (true) {
-            const rc = linux.recvfrom(
-                fd,
-                buffer.ptr,
-                buffer.len,
-                0,
-                null,
-                null,
-            );
-
-            switch (linux.errno(rc)) {
-                .SUCCESS => return rc,
-                .AGAIN => return error.WouldBlock,
-                .INTR => continue,
-                else => return error.RecvFailed,
-            }
+        n = try send(fd, c.wbuffer, 0);
+        if (n > 0 and n <= c.wlength) {
+            const new_wlen = c.wlength - n;
+            @memmove(c.wbuffer[0..new_wlen], c.wbuffer[n..c.wlength]);
+            c.wlength = new_wlen;
         }
     }
 
-    fn sendSome(fd: fd_t, buffer: []const u8) !usize {
-        while (true) {
-            const rc = linux.sendto(
-                fd,
-                buffer.ptr,
-                buffer.len,
-                linux.MSG.NOSIGNAL,
-                null,
-                0,
-            );
-            switch (linux.errno(rc)) {
-                .SUCCESS => return rc,
-                .AGAIN => return error.WouldBlock,
-                .INTR => continue,
-                else => return error.SendFailed,
-            }
+    fn handleWrite(self: *Self, fd: fd_t) void {
+        const c = &self.connections[@intCast(fd)];
+        const n = try send(fd, c.wbuffer, 0);
+        if (n > 0 and n <= c.wlength) {
+            const new_wlen = c.wlength - n;
+            @memmove(c.wbuffer[0..new_wlen], c.wbuffer[n..c.wlength]);
+            c.wlength = new_wlen;
         }
     }
 };
 
-fn setNonBlocking(fd: fd_t) void {
-    const flags = linux.fcntl(fd, linux.F.GETFL, 0);
-    if (flags == -1) return;
-    _ = linux.fcntl(fd, linux.F.SETFL, flags | linux.O.NONBLOCK);
+fn epoll_create1(flags: u32) !fd_t {
+    const rc = linux.epoll_create1(flags);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        else => error.Unexpected,
+    };
 }
 
-fn logErrno(comptime name: []const u8, err: linux.E) void {
-    std.debug.print("[Reactor] {s} failed: {s}\n", .{ name, @tagName(err) });
+fn epoll_ctl(epoll_fd: i32, op: u32, fd: i32, ev: ?*linux.epoll_event) !void {
+    const rc = linux.epoll_ctl(epoll_fd, op, fd, ev);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        else => error.Unexpected,
+    };
 }
 
-fn parseIpv4Address(ip_str: []const u8) error{InvalidIpv4Address}!u32 {
-    if (ip_str.len == 0 or std.mem.eql(u8, ip_str, "0.0.0.0")) return 0;
-    const address = std.Io.net.Ip4Address.parse(ip_str, 0) catch
+fn epoll_wait(epoll_fd: i32, events: []linux.epoll_event, timeout: i32) !usize {
+    const rc = linux.epoll_wait(epoll_fd, events.ptr, events.len, timeout);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        else => error.Unexpected,
+    };
+}
+
+fn close(fd: fd_t) void {
+    _ = linux.close(fd);
+}
+
+fn send(fd: i32, buf: []const u8, flags: u32) !usize {
+    const rc = linux.sendto(fd, buf.ptr, buf.len, flags, null, 0);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        else => error.Unexpected,
+    };
+}
+
+fn recv(fd: i32, buf: []u8, flags: u32) !usize {
+    const rc = linux.recvfrom(fd, buf.ptr, buf.len, flags, null, 0);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        else => error.Unexpected,
+    };
+}
+
+fn socket(domain: u32, socket_type: u32, protocol: u32) !fd_t {
+    const rc = linux.socket(domain, socket_type, protocol);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        else => error.Unexpected,
+    };
+}
+
+fn setsockopt(fd: i32, level: i32, optname: u32, opt: []const u8) !void {
+    const rc = linux.setsockopt(fd, level, optname, opt.ptr, @intCast(opt.len));
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        else => error.Unexpected,
+    };
+}
+
+fn bind(fd: i32, addr: *const linux.sockaddr, len: u32) !void {
+    const rc = linux.bind(fd, addr, len);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        else => error.Unexpected,
+    };
+}
+
+fn listen(fd: i32, backlog: u32) !void {
+    const rc = linux.listen(fd, backlog);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        else => error.Unexpected,
+    };
+}
+
+fn accept(fd: i32, addr: ?*linux.sockaddr, len: ?*u32) void {
+    const rc = linux.accept(fd, addr, len);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        else => error.Unexpected,
+    };
+}
+
+fn parseIpv4Address(ip: []const u8) !u32 {
+    const ipv4 = std.Io.net.Ip4Address.parse(ip, 0) catch
         return error.InvalidIpv4Address;
-    return @bitCast(address.bytes);
+    return @bitCast(ipv4.bytes);
 }
