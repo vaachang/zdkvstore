@@ -38,14 +38,18 @@ pub const Rector = struct {
     handler: Handler,
     connections: [connection_capacity]Connection,
     keep_running: std.atomic.Value(bool) = .init(true),
+    ip: []const u8,
+    port: u16,
 
-    pub fn init(allocator: Allocator, handler: Handler) !Self {
+    pub fn init(allocator: Allocator, handler: Handler, config: *Config) !Self {
         const epfd = epoll_create1(0);
         return .{
             .epfd = epfd,
             .allocator = allocator,
             .handler = handler,
             .connections = @splat(.{}),
+            .ip = config.ip,
+            .port = config.port,
         };
     }
 
@@ -67,8 +71,8 @@ pub const Rector = struct {
 
     fn initListener(self: *Self, ip: []const u8, port: u16) !void {
         const server_fd = try socket(linux.AF.INET, linux.SOCK.STREAM, 0);
-        const one: i32 = 1;
-        try setsockopt(server_fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(one));
+        const opt: i32 = 1;
+        try setsockopt(server_fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(opt));
         const addr = linux.sockaddr.in{
             .addr = parseIpv4Address(ip),
             .port = std.mem.nativeToBig(u16, port),
@@ -122,10 +126,8 @@ pub const Rector = struct {
         try epoll_ctl(self.epfd, linux.EPOLL.CTL_DEL, fd, null);
     }
 
-    pub fn run(self: *Self, config: *Config) !void {
-        const ip = config.ip;
-        const port = config.port;
-        self.initListener(ip, port);
+    pub fn run(self: *Self) !void {
+        self.initListener(self.ip, self.port);
 
         defer self.deinit();
         while (self.keep_running) {
@@ -155,10 +157,11 @@ pub const Rector = struct {
     fn handleAccept(self: *Self) !void {
         const client_addr = linux.sockaddr.in{};
         const client_fd = try accept(self.server_fd, @ptrCast(&client_addr), @sizeOf(linux.sockaddr.in));
+        setNonblocking(client_fd);
         self.register(client_fd);
     }
 
-    fn handleRead(self: *Self, fd: fd_t) void {
+    fn handleRead(self: *Self, fd: fd_t) !void {
         const c = &self.connections[@intCast(fd)];
         const n = try recv(fd, c.rbuffer, 0);
         if (n <= 0) {
@@ -181,7 +184,7 @@ pub const Rector = struct {
         }
     }
 
-    fn handleWrite(self: *Self, fd: fd_t) void {
+    fn handleWrite(self: *Self, fd: fd_t) !void {
         const c = &self.connections[@intCast(fd)];
         const n = try send(fd, c.wbuffer, 0);
         if (n > 0 and n <= c.wlength) {
@@ -202,6 +205,19 @@ fn epoll_create1(flags: u32) !fd_t {
 
 fn epoll_ctl(epoll_fd: i32, op: u32, fd: i32, ev: ?*linux.epoll_event) !void {
     const rc = linux.epoll_ctl(epoll_fd, op, fd, ev);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        else => error.Unexpected,
+    };
+}
+
+fn setNonblocking(fd: fd_t) !void {
+    const flags = try fcntl(fd, linux.F.GETFL, 0);
+    try fcntl(fd, linux.F.SETFL, flags | linux.O.NONBLOCK);
+}
+
+fn fcntl(fd: i32, cmd: i32, arg: usize) !usize {
+    const rc = linux.fcntl(fd, cmd, arg);
     return switch (linux.errno(rc)) {
         .SUCCESS => @intCast(rc),
         else => error.Unexpected,
