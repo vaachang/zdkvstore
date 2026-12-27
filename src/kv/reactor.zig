@@ -59,7 +59,6 @@ pub const Rector = struct {
     pub fn deinit(self: *Self) void {
         close(self.epfd);
         close(self.server_fd);
-        if (self.master_fd != -1) close(self.master_fd);
         self.closeAll();
     }
 
@@ -96,6 +95,7 @@ pub const Rector = struct {
 
     fn removeConnection(self: *Self, fd: fd_t) void {
         const c = &self.connections[@intCast(fd)];
+        self.unregister(fd);
         self.deinitBuffer(c);
         close(fd);
         c.fd = -1;
@@ -134,13 +134,16 @@ pub const Rector = struct {
     pub fn run(self: *Self) !void {
         self.initListener(self.ip, self.port);
 
-        defer self.deinit();
+        defer {
+            std.debug.print("\n[Teardown] Cleaning up Epoll and Network Buffers...\n", .{});
+            self.deinit();
+        }
         if (self.master_fd >= 0) {
-            self.register(self.master_fd);
+            self.addConnection(self.master_fd);
             std.debug.print("[System] Slave is now listening to Master updates (FD: {d})\n", .{self.master_fd});
         }
         std.debug.print("Reactor (Epoll) Server Started on Port: {d} (Dynamic Buffer: 1MB)\n", .{self.port});
-        while (self.keep_running) {
+        while (self.keep_running.load(.acquire)) {
             self.poll();
         }
     }
@@ -156,8 +159,7 @@ pub const Rector = struct {
             const event = self.epoll_events[i].events;
             if (event & linux.EPOLL.IN) {
                 self.handleRead(fd);
-            }
-            if (event & linux.EPOLL.OUT) {
+            } else if (event & linux.EPOLL.OUT) {
                 self.handleWrite(fd);
             }
         }
@@ -165,41 +167,81 @@ pub const Rector = struct {
 
     fn handleAccept(self: *Self) !void {
         const client_addr = linux.sockaddr.in{};
-        const client_fd = try accept(self.server_fd, @ptrCast(&client_addr), @sizeOf(linux.sockaddr.in));
+        const client_fd = accept(
+            self.server_fd,
+            @ptrCast(&client_addr),
+            @sizeOf(linux.sockaddr.in),
+        ) catch return error.AcceptFailed;
+        if (client_fd >= connection_capacity) {
+            close(client_fd);
+            return error.TooManyConnections;
+        }
         setNonblocking(client_fd);
+
+        const opt: i32 = 1;
+        try setsockopt(client_fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&opt));
         self.register(client_fd);
     }
 
     fn handleRead(self: *Self, fd: fd_t) !void {
         const c = &self.connections[@intCast(fd)];
-        const n = try recv(fd, c.rbuffer, 0);
-        if (n <= 0) {
+        const rn = try recv(fd, c.rbuffer[c.rlength..buffer_length], 0);
+        if (rn <= 0) {
             self.removeConnection(fd);
             return;
         }
-        c.rlength += n;
-        const reply = self.handler(c.rbuffer[0..c.rlength], c.wbuffer[c.wlength..buffer_length]);
+        c.rlength += rn;
+
+        const reply = self.handler(c.rbuffer[0..c.rlength], c.wbuffer);
         if (reply.consumed > 0) {
             const new_rlen = c.rlength - reply.consumed;
             @memmove(c.rbuffer[0..new_rlen], c.rbuffer[reply.consumed..c.rlength]);
-            c.wlength += reply.produced;
+            c.rlength = new_rlen;
         }
 
-        n = try send(fd, c.wbuffer, 0);
-        if (n > 0 and n <= c.wlength) {
-            const new_wlen = c.wlength - n;
-            @memmove(c.wbuffer[0..new_wlen], c.wbuffer[n..c.wlength]);
-            c.wlength = new_wlen;
+        c.wlength = reply.produced;
+        if (c.wlength > 0) {
+            const wn = send(fd, c.wbuffer[0..c.wlength], 0) catch |err|
+                switch (err) {
+                    .WouldBlock => return,
+                    else => {
+                        self.removeConnection(fd);
+                        return error.SendFailed;
+                    },
+                };
+            if (wn > 0) {
+                if (wn == c.wlength) {
+                    c.wlength = 0;
+                } else {
+                    const new_wlen = c.wlength - wn;
+                    @memmove(c.wbuffer[0..new_wlen], c.wbuffer[wn..c.wlength]);
+                    c.wlength = new_wlen;
+                    self.modify(fd, linux.EPOLL.OUT);
+                }
+            }
         }
     }
 
+    // 因为是半双工协议所以单次只能读或者写
     fn handleWrite(self: *Self, fd: fd_t) !void {
         const c = &self.connections[@intCast(fd)];
-        const n = try send(fd, c.wbuffer, 0);
-        if (n > 0 and n <= c.wlength) {
-            const new_wlen = c.wlength - n;
-            @memmove(c.wbuffer[0..new_wlen], c.wbuffer[n..c.wlength]);
-            c.wlength = new_wlen;
+        const n = send(fd, c.wbuffer[0..c.wlength], 0) catch |err|
+            switch (err) {
+                .WouldBlock => return,
+                else => {
+                    self.removeConnection(fd);
+                    return error.SendFailed;
+                },
+            };
+        if (n > 0) {
+            if (c.wlength == n) {
+                c.wlength = 0;
+                self.modify(fd, linux.EPOLL.IN);
+            } else {
+                const new_wlen = c.wlength - n;
+                @memmove(c.wbuffer[0..new_wlen], c.wbuffer[n..c.wlength]);
+                c.wlength = new_wlen;
+            }
         }
     }
 };
@@ -221,8 +263,8 @@ fn epoll_ctl(epoll_fd: i32, op: u32, fd: i32, ev: ?*linux.epoll_event) !void {
 }
 
 fn setNonblocking(fd: fd_t) !void {
-    const flags = try fcntl(fd, linux.F.GETFL, 0);
-    try fcntl(fd, linux.F.SETFL, flags | linux.O.NONBLOCK);
+    const flags = fcntl(fd, linux.F.GETFL, 0) catch return;
+    fcntl(fd, linux.F.SETFL, flags | linux.O.NONBLOCK) catch return;
 }
 
 fn fcntl(fd: i32, cmd: i32, arg: usize) !usize {
@@ -249,6 +291,7 @@ fn send(fd: i32, buf: []const u8, flags: u32) !usize {
     const rc = linux.sendto(fd, buf.ptr, buf.len, flags, null, 0);
     return switch (linux.errno(rc)) {
         .SUCCESS => @intCast(rc),
+        .AGAIN => error.WouldBlock,
         else => error.Unexpected,
     };
 }
@@ -257,6 +300,7 @@ fn recv(fd: i32, buf: []u8, flags: u32) !usize {
     const rc = linux.recvfrom(fd, buf.ptr, buf.len, flags, null, 0);
     return switch (linux.errno(rc)) {
         .SUCCESS => @intCast(rc),
+        .AGAIN => error.WouldBlock,
         else => error.Unexpected,
     };
 }
