@@ -41,6 +41,7 @@ pub const Rector = struct {
     ip: []const u8,
     port: u16,
     master_fd: fd_t = -1,
+    epoll_events: [events_size]linux.epoll_event = undefined,
 
     pub fn init(allocator: Allocator, handler: Handler, config: *Config, master_fd: fd_t) !Self {
         const epfd = epoll_create1(0);
@@ -134,22 +135,25 @@ pub const Rector = struct {
         self.initListener(self.ip, self.port);
 
         defer self.deinit();
-        if (self.master_fd >= 0) self.register(self.master_fd);
+        if (self.master_fd >= 0) {
+            self.register(self.master_fd);
+            std.debug.print("[System] Slave is now listening to Master updates (FD: {d})\n", .{self.master_fd});
+        }
+        std.debug.print("Reactor (Epoll) Server Started on Port: {d} (Dynamic Buffer: 1MB)\n", .{self.port});
         while (self.keep_running) {
             self.poll();
         }
     }
 
     fn poll(self: *Self) !void {
-        const epoll_events: []linux.epoll_event = undefined;
-        const nready = try epoll_wait(self.epfd, epoll_events, epoll_wait_time_ms);
+        const nready = try epoll_wait(self.epfd, self.epoll_events, epoll_wait_time_ms);
         for (0..nready) |i| {
-            const fd = epoll_events[i].data.fd;
+            const fd = self.epoll_events[i].data.fd;
             if (fd == self.server_fd) {
                 self.handleAccpet();
                 continue;
             }
-            const event = epoll_events[i].events;
+            const event = self.epoll_events[i].events;
             if (event & linux.EPOLL.IN) {
                 self.handleRead(fd);
             }
