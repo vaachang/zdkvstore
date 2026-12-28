@@ -61,10 +61,14 @@ pub const Reactor = struct {
     // 失败时释放所有资源
     pub fn deinit(self: *Self) void {
         std.debug.print("\n[Teardown] Cleaning up Epoll and Network Buffers...\n", .{});
-        if (self.epfd >= 0)
+        if (self.epfd >= 0) {
             close(self.epfd);
-        if (self.server_fd >= 0)
+            self.epfd = -1;
+        }
+        if (self.server_fd >= 0) {
             close(self.server_fd);
+            self.server_fd = -1;
+        }
         self.closeAll();
     }
 
