@@ -184,7 +184,14 @@ pub const Reactor = struct {
 
     fn handleRead(self: *Self, fd: fd_t) !void {
         const c = &self.connections[@intCast(fd)];
-        const rn = try recv(fd, c.rbuffer[c.rlength..buffer_length], 0);
+        const rn = recv(fd, c.rbuffer[c.rlength..buffer_length], 0) catch |err|
+            switch (err) {
+                error.WouldBlock => return,
+                else => {
+                    try self.removeConnection(fd);
+                    return error.SendFailed;
+                },
+            };
         if (rn <= 0) {
             try self.removeConnection(fd);
             return;
